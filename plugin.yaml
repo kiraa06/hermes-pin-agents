@@ -1,0 +1,10 @@
+name: pin-agents
+version: 0.1.0
+description: "Pin a chat, get an agent. Every pinned session in the default profile gets its own Hermes agent (cloned profile + Bot Chat seeded with the chat's history), so agents can @mention and message_agent each other. Unpin and the agent is backed up and removed."
+author: kiraa06
+kind: standalone
+provides_tools: []
+provides_hooks:
+  - on_session_end
+provides_commands:
+  - pin-agents
