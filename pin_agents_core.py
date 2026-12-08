@@ -104,6 +104,21 @@ def save_registry(reg: dict) -> None:
 
 
 @contextmanager
+def registry_txn():
+    """Locked load-modify-save. Every registry write goes through here, because detached seed
+    processes and the sync run update it concurrently (a stale in-memory copy loses updates)."""
+    fh = open(data_dir() / "registry.lock", "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    try:
+        reg = load_registry()
+        yield reg
+        save_registry(reg)
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+
+@contextmanager
 def sync_lock():
     fh = open(data_dir() / "sync.lock", "w")
     try:
@@ -311,15 +326,14 @@ def seed_agent(name: str) -> None:
         if ev.get("type") == "result":
             text = ev.get("text") or ""
     m = re.search(r"^ROLE:\s*(.+)$", text, re.M)
-    reg = load_registry()
-    for e in reg["agents"].values():
-        if e.get("profile") == name:
-            if m:
-                e["description"] = m.group(1).strip()[:300]
-                write_ui_meta(name, e["title"], e["description"])
-            e["status"] = "ready" if r.returncode == 0 else "seed-failed"
-            e["seeded_at"] = now_iso()
-    save_registry(reg)
+    with registry_txn() as reg:
+        for e in reg["agents"].values():
+            if e.get("profile") == name and e.get("status") != "retired":
+                if m:
+                    e["description"] = m.group(1).strip()[:300]
+                    write_ui_meta(name, e["title"], e["description"])
+                e["status"] = "ready" if r.returncode == 0 else "seed-failed"
+                e["seeded_at"] = now_iso()
     log(f"seeded {name} rc={r.returncode} role={'yes' if m else 'no'}")
 
 
@@ -435,10 +449,12 @@ def sync(*, dry_run: bool = False, quiet: bool = False, only: str | None = None)
             to_retire = [e for e in to_retire if e["session_id"] == only]
         pinned_ids = {s["id"] for s in pinned}
 
-        # pinned again before the confirm window ran out: reset the counter
-        for e in reg["agents"].values():
-            if e.get("status") != "retired" and e["session_id"] in pinned_ids and e.get("unpinned_seen"):
-                e["unpinned_seen"] = 0
+        if not dry_run:
+            # pinned again before the confirm window ran out: reset the counter
+            with registry_txn() as live:
+                for e in live["agents"].values():
+                    if e.get("status") != "retired" and e["session_id"] in pinned_ids and e.get("unpinned_seen"):
+                        e["unpinned_seen"] = 0
 
         taken = {e["profile"] for e in reg["agents"].values() if e.get("status") != "retired"}
         for s in to_create:
@@ -455,9 +471,9 @@ def sync(*, dry_run: bool = False, quiet: bool = False, only: str | None = None)
                     if old_chat.is_dir():
                         shutil.copytree(old_chat, profile_dir(name) / "pin-agent" / "previous-botchat",
                                         dirs_exist_ok=True)
-                reg["agents"][s["id"]] = entry
+                with registry_txn() as live:
+                    live["agents"][s["id"]] = entry
                 taken.add(name)
-                save_registry(reg)
                 spawn_seed(name)
                 out.append(f"created @{name} for pinned chat \"{s['title']}\" (seeding its Bot Chat)")
                 log(f"created {name} for {s['id']}")
@@ -470,19 +486,19 @@ def sync(*, dry_run: bool = False, quiet: bool = False, only: str | None = None)
             if dry_run:
                 out.append(f"would retire @{e['profile']} (\"{e['title']}\" unpinned, seen {seen}/{UNPIN_CONFIRM_RUNS})")
                 continue
-            e["unpinned_seen"] = seen
+            with registry_txn() as live:
+                live["agents"][e["session_id"]]["unpinned_seen"] = seen
             if seen < UNPIN_CONFIRM_RUNS:
                 continue
             try:
                 archive = retire_agent(e)
-                e.update(status="retired", retired_at=now_iso(), backup=archive)
+                with registry_txn() as live:
+                    live["agents"][e["session_id"]].update(status="retired", retired_at=now_iso(), backup=archive)
                 out.append(f"retired @{e['profile']} (\"{e['title']}\" was unpinned). Backup: {archive}")
                 log(f"retired {e['profile']} backup={archive}")
             except Exception as exc:
                 out.append(f"failed to retire @{e['profile']}: {exc}")
                 log(f"retire failed {e['profile']}: {exc}")
-        if not dry_run:
-            save_registry(reg)
     return out
 
 
